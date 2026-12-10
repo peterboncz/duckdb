@@ -27,7 +27,6 @@ namespace duckdb {
 
 constexpr const idx_t BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
 static constexpr const idx_t BITPACKING_METADATA_GROUP_SIZE = STANDARD_VECTOR_SIZE > 512 ? STANDARD_VECTOR_SIZE : 2048;
-//! Scan tuning limit in values, independent of the on-disk algorithm group size.
 static constexpr idx_t BITPACKING_PREFETCH_GROUPS = 8;
 static constexpr idx_t BITPACKING_MAX_SCALAR_VALUES = 4;
 
@@ -667,28 +666,6 @@ template <class T, class T_U = typename MakeUnsigned<T>::type>
 static T DeltaDecode(unsafe_array_ptr<T> values, T previous_value) {
 	D_ASSERT(!values.empty());
 
-#if DUCKDB_AUTOVEC_X86
-	// 4-lane prefix sum: one add+splat per 4 values instead of per value (1.6x on x86; a loss on NEON)
-	if constexpr (sizeof(T) == 4) {
-		auto lanes = reinterpret_cast<uint32_t *>(values.data());
-		const auto size = values.size();
-		duckdb_av_u32x4 run = duckdb_av_u32x4 {} + static_cast<uint32_t>(previous_value);
-		size_t k = 0;
-		for (; k + 4 <= size; k += 4) {
-			duckdb_av_u32x4 v;
-			memcpy(&v, lanes + k, 16);
-			v = PrefixSum(v) + run;
-			memcpy(lanes + k, &v, 16);
-			run = duckdb_av_u32x4 {} + v[3];
-		}
-		uint32_t prev = run[0];
-		for (; k < size; k++) {
-			prev = lanes[k] += prev;
-		}
-		return static_cast<T>(prev);
-	}
-#endif
-
 	// Use unsigned arithmetic to avoid signed overflow on corrupt data.
 	auto udata = reinterpret_cast<T_U *>(values.data());
 	T_U carry = static_cast<T_U>(previous_value);
@@ -1226,11 +1203,10 @@ void BitpackingScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_c
 //===--------------------------------------------------------------------===//
 // Select
 //===--------------------------------------------------------------------===//
-//! Above this fraction of the vector, decoding every row beats the per-value and per-group paths.
-static constexpr idx_t BITPACKING_SELECT_DENSE_FRACTION = 64;
-
 template <class T>
-static bool BitpackingSelectIsDense(BitpackingScanState<T> &scan_state, idx_t vector_count, idx_t sel_count) {
+static bool BitpackingSelectIsDense(BitpackingScanState<T> &scan_state, idx_t vector_count, const SelectionVector &sel,
+                                    idx_t sel_count) {
+	static constexpr idx_t GROUP_SIZE = BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
 	// load the group the selection starts in, so that its mode is known
 	if (scan_state.IsInitial()) {
 		scan_state.LoadGroup(0);
@@ -1238,6 +1214,8 @@ static bool BitpackingSelectIsDense(BitpackingScanState<T> &scan_state, idx_t ve
 	           scan_state.GetCurrentGroup().index + 1 < scan_state.group_count) {
 		scan_state.LoadGroup(scan_state.GetCurrentGroup().index + 1);
 	}
+	idx_t base = 0;
+	bool has_scalar_decoder = false;
 	if (scan_state.HasCurrentGroup()) {
 		auto &current = scan_state.GetCurrentGroup();
 		if (!current.AtEnd() && (current.metadata.mode == BitpackingMode::CONSTANT ||
@@ -1245,8 +1223,36 @@ static bool BitpackingSelectIsDense(BitpackingScanState<T> &scan_state, idx_t ve
 			// constant modes compute selected rows directly
 			return false;
 		}
+		base = current.offset % GROUP_SIZE;
+		has_scalar_decoder = current.metadata.mode == BitpackingMode::FOR;
 	}
-	return sel_count * BITPACKING_SELECT_DENSE_FRACTION >= vector_count;
+	if (sel_count > vector_count / 2) {
+		return true;
+	}
+	const idx_t total_groups = (base + vector_count + GROUP_SIZE - 1) / GROUP_SIZE;
+	const idx_t dense_threshold = (total_groups + 1) / 2;
+	const idx_t min_rows_per_decoded_group = has_scalar_decoder ? BITPACKING_MAX_SCALAR_VALUES + 1 : 1;
+	if (sel_count / min_rows_per_decoded_group < dense_threshold) {
+		return false;
+	}
+	idx_t decoded_groups = 0;
+	idx_t last_group = DConstants::INVALID_INDEX;
+	for (idx_t i = 0; i < sel_count; i++) {
+		const idx_t group = (base + sel.get_index(i)) / GROUP_SIZE;
+		if (group != last_group) {
+			last_group = group;
+			// Groups served by scalar extraction do not require a full group decode.
+			if (has_scalar_decoder &&
+			    (sel_count - i <= BITPACKING_MAX_SCALAR_VALUES ||
+			     (base + sel.get_index(i + BITPACKING_MAX_SCALAR_VALUES)) / GROUP_SIZE != group)) {
+				continue;
+			}
+			if (++decoded_groups >= dense_threshold) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 template <class T, class T_U = typename MakeUnsigned<T>::type>
@@ -1257,7 +1263,7 @@ void BitpackingSelect(ColumnSegment &segment, ColumnScanState &state, idx_t vect
 	T *result_data = FlatVector::GetDataMutable<T>(result) + result_offset;
 
 	// Scan dense selections and gather the selected rows.
-	if (BitpackingSelectIsDense(scan_state, vector_count, sel_count)) {
+	if (BitpackingSelectIsDense(scan_state, vector_count, sel, sel_count)) {
 		auto scanned = scan_state.GetSelectBuffer(vector_count);
 		BitpackingScanData<T>(scan_state, vector_count, scanned, 0);
 		for (idx_t i = 0; i < sel_count; i++) {
