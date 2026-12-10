@@ -1,7 +1,8 @@
 #include "catch.hpp"
 #include "duckdb/common/bitpacking.hpp"
+#include "duckdb/common/vector.hpp"
 
-using namespace duckdb;
+namespace duckdb {
 
 namespace {
 
@@ -50,3 +51,5 @@ TEST_CASE("Bitpacking preserves native packed words at every width", "[bitpackin
 		CheckBitpackingLayout<uint64_t, uint32_t>(groups);
 	}
 }
+
+} // namespace duckdb
