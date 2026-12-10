@@ -51,7 +51,7 @@ template <uint32_t WIDTH, class T, std::size_t INDEX>
 static inline void UnpackValue(const uint8_t *DUCKDB_BITPACKING_RESTRICT in, T *DUCKDB_BITPACKING_RESTRICT out,
                                T frame) {
 	using Word = PackedWord<T>;
-	constexpr uint32_t WORD_BITS = sizeof(Word) * 8;
+	constexpr auto WORD_BITS = sizeof(Word) * 8;
 	constexpr auto SHIFT = (INDEX * WIDTH) % WORD_BITS;
 	auto word = in + (INDEX * WIDTH / WORD_BITS) * sizeof(Word);
 	T value = duckdb::Load<Word>(word) >> SHIFT;
@@ -252,7 +252,7 @@ static inline void UnpackThreeByteIntegers(const uint8_t *DUCKDB_BITPACKING_REST
 	for (std::size_t group = 0; group < groups; group++) {
 		const auto packed = in + group * BITPACKING_GROUP_SIZE * 3;
 		uint8_t expanded[BITPACKING_GROUP_SIZE * 4];
-		for (unsigned i = 0; i < BITPACKING_GROUP_SIZE; i++) {
+		for (std::size_t i = 0; i < BITPACKING_GROUP_SIZE; i++) {
 			expanded[4 * i] = packed[3 * i];
 			expanded[4 * i + 1] = packed[3 * i + 1];
 			expanded[4 * i + 2] = packed[3 * i + 2];
@@ -260,7 +260,7 @@ static inline void UnpackThreeByteIntegers(const uint8_t *DUCKDB_BITPACKING_REST
 		}
 		uint32_t values[BITPACKING_GROUP_SIZE];
 		std::memcpy(values, expanded, sizeof(values));
-		for (unsigned i = 0; i < BITPACKING_GROUP_SIZE; i++) {
+		for (std::size_t i = 0; i < BITPACKING_GROUP_SIZE; i++) {
 			out[group * BITPACKING_GROUP_SIZE + i] = values[i] + frame;
 		}
 	}
@@ -309,7 +309,7 @@ static inline void UnpackBuffer(const uint8_t *DUCKDB_BITPACKING_RESTRICT in, T 
 template <uint32_t WIDTH, class T, std::size_t INDEX>
 static inline void PackValue(const T *DUCKDB_BITPACKING_RESTRICT in, uint8_t *DUCKDB_BITPACKING_RESTRICT out) {
 	using Word = PackedWord<T>;
-	constexpr uint32_t WORD_BITS = sizeof(Word) * 8;
+	constexpr auto WORD_BITS = sizeof(Word) * 8;
 	constexpr auto SHIFT = (INDEX * WIDTH) % WORD_BITS;
 	auto word = out + (INDEX * WIDTH / WORD_BITS) * sizeof(Word);
 	const uint64_t value = in[INDEX] & Mask<WIDTH>();
